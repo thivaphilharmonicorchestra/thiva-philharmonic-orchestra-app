@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'thiva-philharmonic-v144';
+const CACHE_VERSION = 'thiva-philharmonic-v148';
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const PUSH_OPEN_CACHE = 'thiva-philharmonic-push-open';
 
@@ -15,7 +15,9 @@ const STATIC_ASSETS = [
     './vendor/pdf.min.js',
     './vendor/pdf.worker.min.js',
     './vendor/pdf-lib.min.js',
-    './vendor/NoSleep.min.js'
+    './vendor/NoSleep.min.js',
+    './vendor/xlsx.full.min.js',
+    './logo.png'
 ];
 
 self.addEventListener('install', (event) => {
