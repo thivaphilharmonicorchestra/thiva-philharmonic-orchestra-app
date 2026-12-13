@@ -706,6 +706,7 @@
     <script src="./vendor/supabase.min.js"></script>
     <script src="./vendor/pdf.min.js"></script>
     <script src="./vendor/NoSleep.min.js"></script>
+    <script src="./vendor/xlsx.full.min.js"></script>
     <script>
         pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.js';
     </script>
@@ -1242,7 +1243,7 @@
             }
         }
 
-        const LOGO_URL = 'https://raw.githubusercontent.com/thivaphilharmonic-maker/thiva-philharmonic-orchestra-app/main/logo.png';
+        const LOGO_URL = './logo.png';
         const APP_ICON_URL = './thiva_app_icon.png';
         const ANDROID_ICON_URL = './thiva_app_icon_android.png';
 
@@ -5056,14 +5057,23 @@
             const remaining = Object.fromEntries(
                 Object.entries(pageAnnotations).filter(([, value]) => value && (value.drawing || value.highlighting || typeof value === 'string'))
             );
-            if (Object.keys(remaining).length === 0) localStorage.removeItem(storageKey);
-            else localStorage.setItem(storageKey, JSON.stringify(remaining));
-            annotationsDirty = false;
+            try {
+                if (Object.keys(remaining).length === 0) localStorage.removeItem(storageKey);
+                else localStorage.setItem(storageKey, JSON.stringify(remaining));
+                annotationsDirty = false;
+                return true;
+            } catch (error) {
+                annotationsDirty = true;
+                const quotaBlocked = error && (error.name === 'QuotaExceededError' || error.code === 22 || error.code === 1014);
+                showViewerNotice(quotaBlocked
+                    ? 'Δεν αποθηκεύτηκαν οι σημειώσεις — άδεια ο τοπικός χώρος αποθήκευσης.'
+                    : 'Δεν αποθηκεύτηκαν οι σημειώσεις.');
+                return false;
+            }
         }
 
         function saveAnnotations() {
-            persistAnnotations();
-            showViewerNotice('Οι σημειώσεις αποθηκεύτηκαν.');
+            if (persistAnnotations()) showViewerNotice('Οι σημειώσεις αποθηκεύτηκαν.');
         }
 
         function showViewerNotice(message) {
@@ -5101,6 +5111,25 @@
                     console.error(e);
                 }
             }
+        }
+
+        // When the user manually opens the "Προηγούμενες εκδηλώσεις" <details>,
+        // move the view to the bottom (most recent past event) of the expanded
+        // list instead of leaving it at the top (oldest past event).
+        function wirePastDetailsAutoScroll(details) {
+            if (!details) return;
+            const summary = details.querySelector('summary');
+            if (!summary) return;
+            summary.addEventListener('click', () => {
+                // The default action toggles <details> after click handlers run,
+                // so open === false here means the user is about to open it.
+                if (details.open) return;
+                requestAnimationFrame(() => {
+                    const list = details.querySelector(':scope > .space-y-4') || details.lastElementChild;
+                    const lastCard = list ? list.lastElementChild : null;
+                    if (lastCard) lastCard.scrollIntoView({ block: 'start', behavior: 'smooth' });
+                });
+            });
         }
 
         // --- EVENTS TAB ---
@@ -5293,6 +5322,7 @@
             html += '</div>';
 
             content.innerHTML = html;
+            wirePastDetailsAutoScroll(content.querySelector('details'));
             placePinnedTools();
         }
 
@@ -5585,6 +5615,7 @@
             content.innerHTML = html;
             const details = content.querySelector('details');
             if (options.pastOpen && details) details.open = true;
+            wirePastDetailsAutoScroll(details);
             const scroller = content.querySelector('.tab-scroll') || content;
             const restore = () => {
                 if (options.scrollY != null && scroller) scroller.scrollTop = options.scrollY;
@@ -6415,18 +6446,6 @@
             document.body.appendChild(toast);
         }
 
-        async function loadXlsxLibrary() {
-            if (window.XLSX) return window.XLSX;
-            await new Promise((resolve, reject) => {
-                const script = document.createElement('script');
-                script.src = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
-                script.onload = resolve;
-                script.onerror = () => reject(new Error('Αδυναμία φόρτωσης Excel βιβλιοθήκης.'));
-                document.head.appendChild(script);
-            });
-            return window.XLSX;
-        }
-
         function autosizeSheetColumns(ws, aoa) {
             const colCount = Math.max(0, ...aoa.map(row => row.length));
             ws['!cols'] = Array.from({ length: colCount }, (_, i) => {
@@ -6467,7 +6486,8 @@
             setTabLoading(true);
             let XLSX;
             try {
-                XLSX = await loadXlsxLibrary();
+                XLSX = window.XLSX;
+                if (!XLSX) throw new Error('Αδυναμία φόρτωσης Excel βιβλιοθήκης.');
             } catch (e) {
                 if (btn) btn.disabled = false;
                 setTabLoading(false);
