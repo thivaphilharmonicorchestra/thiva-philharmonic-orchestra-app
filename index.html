@@ -223,6 +223,9 @@
             flex: 1 1 auto;
             min-height: 0;
             overflow-y: auto;
+            /* overflow-y:auto makes overflow-x compute to auto per CSS spec;
+               clip the horizontal axis so content can never pan sideways. */
+            overflow-x: hidden;
             -webkit-overflow-scrolling: touch;
             overscroll-behavior: none;
             padding-bottom: 5.75rem;
@@ -1477,6 +1480,7 @@
             eraser: { width: 20 }
         };
         let activePieceId = null;
+        let viewerPieceSequence = [];
 
         let currentCalendarMonth = new Date().getMonth();
         let currentCalendarYear = new Date().getFullYear();
@@ -2431,7 +2435,7 @@
             if (isAdminRole() || isConductorRole()) {
                 try { await supabaseClient.rpc('sync_music_pdf_updated_at'); } catch (e) {}
             }
-            const cols = 'id, piece_title, composer, concert_set, instrument_part, pdf_link, musical_part_id, updated_at';
+            const cols = 'id, piece_title, composer, concert_set, instrument_part, pdf_link, musical_part_id, updated_at, set_order';
             const run = (selectCols) => supabaseClient
                 .from('music_library')
                 .select(selectCols)
@@ -3298,6 +3302,18 @@
                 );
             }
             displayed.sort((a, b) => {
+                const setA = (a.concert_set || '').trim();
+                const setB = (b.concert_set || '').trim();
+                // Inside one set, follow the admin playback order (set_order,
+                // then insertion id); across sets keep the title ordering.
+                if (setA === setB) {
+                    const orderA = Number(a.set_order) || 0;
+                    const orderB = Number(b.set_order) || 0;
+                    if (orderA !== orderB) return orderA - orderB;
+                    const idA = Number(a.id) || 0;
+                    const idB = Number(b.id) || 0;
+                    if (idA !== idB) return idA - idB;
+                }
                 const title = (a.piece_title || '').localeCompare(b.piece_title || '', 'el', { sensitivity: 'base' });
                 if (title !== 0) return title;
                 const composer = (a.composer || '').localeCompare(b.composer || '', 'el', { sensitivity: 'base' });
@@ -3383,12 +3399,34 @@
                         </div>
                         <button onclick="addMusic()" class="w-full bg-emerald-600 hover:bg-emerald-500 py-2.5 rounded font-semibold text-sm">Μεταφόρτωση & Προσθήκη</button>
                     </div>
+                    ${allSets.length ? `
+                    <div class="mt-4 bg-slate-800 p-4 rounded-xl border border-slate-700">
+                        <h3 class="font-bold text-sm text-indigo-400 mb-2">Διαχειριστής: Σειρά κομματιών ανά σετ</h3>
+                        <p class="text-[11px] text-slate-400 mb-2">Η σειρά εφαρμόζεται αυτόματα σε όλες τις συσκευές και διέπει την πρόοδο με swipe στην προβολή παρτιτούρας.</p>
+                        <select id="so-set" class="w-full mb-2 p-2.5 bg-slate-900 border border-slate-700 rounded text-sm text-white">
+                            ${allSets.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('')}
+                        </select>
+                        <div id="so-list" class="space-y-2"></div>
+                    </div>
+                    ` : ''}
                 `;
             }
             html += '</div>';
 
             content.innerHTML = html;
             placePinnedTools();
+            const soSetSelect = document.getElementById('so-set');
+            if (soSetSelect) {
+                renderSetOrderList();
+                soSetSelect.addEventListener('change', () => renderSetOrderList());
+                const soList = document.getElementById('so-list');
+                if (soList) soList.addEventListener('click', (event) => {
+                    const btn = event.target.closest('[data-move-set-piece]');
+                    if (!btn) return;
+                    event.preventDefault();
+                    moveSetPiece(btn.getAttribute('data-set'), Number(btn.getAttribute('data-index')), Number(btn.getAttribute('data-move')));
+                });
+            }
             const search = document.getElementById('mf-search');
             const searchClear = document.getElementById('mf-search-clear');
             const syncSearchClear = () => {
@@ -3907,6 +3945,8 @@
                 showAppNotice('Η παρτιτούρα δεν βρέθηκε.');
                 return;
             }
+            // Remember the ordered set so swipe can advance/rewind pieces.
+            viewerPieceSequence = setPieceSequenceFor(item);
             return openSecurePdf(item.pdf_link, item.id);
         }
 
@@ -3917,6 +3957,144 @@
                 return;
             }
             return shareSheetPdf(item.pdf_link, item.piece_title || 'partitura', item.id);
+        }
+
+        // Rows of one concert set in playback order (set_order, then id).
+        function setOrderRows(setName) {
+            const key = String(setName || '').trim();
+            return musicLibraryCache
+                .filter(m => (m.concert_set || '').trim() === key)
+                .sort((a, b) => {
+                    const orderA = Number(a.set_order) || 0;
+                    const orderB = Number(b.set_order) || 0;
+                    if (orderA !== orderB) return orderA - orderB;
+                    return (Number(a.id) || 0) - (Number(b.id) || 0);
+                });
+        }
+
+        // Pieces the current musician may open, in set order.
+        function setPieceSequenceFor(item) {
+            if (!item) return [];
+            const setName = (item.concert_set || '').trim();
+            const pool = setName ? setOrderRows(setName) : [item];
+            return pool.filter(row => row.pdf_link).map(row => Number(row.id));
+        }
+
+        function renderSetOrderList() {
+            const select = document.getElementById('so-set');
+            const list = document.getElementById('so-list');
+            if (!select || !list) return;
+            const setName = select.value;
+            const rows = setOrderRows(setName);
+            if (!rows.length) {
+                list.innerHTML = '<p class="text-[11px] text-slate-500">Δεν υπάρχουν κομμάτια σε αυτό το σετ.</p>';
+                return;
+            }
+            list.innerHTML = rows.map((row, index) => `
+                <div class="flex items-center justify-between gap-2 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2">
+                    <div class="min-w-0">
+                        <span class="text-[10px] text-indigo-300 font-semibold mr-1">${index + 1}.</span>
+                        <span class="text-xs text-white">${escapeHtml(row.piece_title || '')} • ${escapeHtml(musicPartLabel(row))}</span>
+                    </div>
+                    <div class="flex items-center gap-1 shrink-0">
+                        <button type="button" data-move-set-piece data-set="${escapeHtml(setName)}" data-index="${index}" data-move="-1" ${index === 0 ? 'disabled' : ''} class="h-8 w-8 flex items-center justify-center rounded-md bg-slate-700 text-slate-200 disabled:opacity-40" aria-label="Μεταφορά πιο πάνω">↑</button>
+                        <button type="button" data-move-set-piece data-set="${escapeHtml(setName)}" data-index="${index}" data-move="1" ${index === rows.length - 1 ? 'disabled' : ''} class="h-8 w-8 flex items-center justify-center rounded-md bg-slate-700 text-slate-200 disabled:opacity-40" aria-label="Μεταφορά πιο κάτω">↓</button>
+                    </div>
+                </div>`).join('');
+        }
+
+        // Move a piece up/down inside its set and persist the new order.
+        async function moveSetPiece(setName, index, delta) {
+            if (!isAdminRole()) {
+                showAppNotice('Μόνο οι διαχειριστές μπορούν να αλλάξουν τη σειρά.');
+                return;
+            }
+            const rows = setOrderRows(setName);
+            const target = index + delta;
+            if (index < 0 || index >= rows.length || target < 0 || target >= rows.length) return;
+            const reordered = rows.slice();
+            const [moved] = reordered.splice(index, 1);
+            reordered.splice(target, 0, moved);
+            const changes = [];
+            reordered.forEach((row, i) => {
+                const order = i + 1;
+                if ((Number(row.set_order) || 0) !== order) changes.push({ row, order });
+            });
+            if (!changes.length) return;
+            const rollback = changes.map(change => ({ id: change.row.id, order: Number(change.row.set_order) || 0 }));
+            changes.forEach(change => { change.row.set_order = change.order; });
+            paintMusicResults();
+            renderSetOrderList();
+            try {
+                for (const change of changes) {
+                    const { error } = await supabaseClient
+                        .from('music_library')
+                        .update({ set_order: change.order })
+                        .eq('id', change.row.id);
+                    if (error) throw error;
+                }
+            } catch (error) {
+                rollback.forEach(item => {
+                    const row = musicLibraryCache.find(m => Number(m.id) === Number(item.id));
+                    if (row) row.set_order = item.order;
+                });
+                paintMusicResults();
+                renderSetOrderList();
+                showAppNotice('Η αποθήκευση της σειράς απέτυχε: ' + error.message);
+            }
+        }
+
+        // Swipe past the last/first page: jump to the next/previous piece.
+        // Only pieces that belong to the remembered set may chain, so read-only
+        // documents (internal regulations) never jump into a score.
+        function stepPieceInViewer(delta) {
+            const sequence = Array.isArray(viewerPieceSequence) ? viewerPieceSequence : [];
+            if (sequence.length < 2 || pdfOpenBusy || !isPdfViewerOpen()) return;
+            const index = sequence.indexOf(Number(activePieceId));
+            if (index === -1) return;
+            const nextIndex = (index + delta + sequence.length) % sequence.length;
+            loadPieceIntoViewer(sequence[nextIndex]);
+        }
+
+        async function loadPieceIntoViewer(pieceId) {
+            const item = musicPieceById(pieceId);
+            if (!item?.pdf_link || pdfOpenBusy) return;
+            const previousId = activePieceId;
+            pdfOpenBusy = true;
+            try {
+                // Fresh page state so annotations never leak between pieces.
+                Object.keys(pageAnnotations).forEach((key) => { delete pageAnnotations[key]; });
+                annotationHistory = [];
+                annotationRedoHistory = [];
+                showPdfViewerShell({ pieceId });
+                const bytes = await bytesForSheetPdf(item.pdf_link, pieceId);
+                await openPdfViewer(bytes, pieceId, { shellReady: true, rethrow: true });
+            } catch (error) {
+                try {
+                    if (navigator.onLine !== false) {
+                        const retry = await bytesForSheetPdf(item.pdf_link, pieceId, { preferNetwork: true });
+                        await openPdfViewer(retry, pieceId, { shellReady: true, rethrow: true });
+                        return;
+                    }
+                } catch (retryErr) {
+                    error = retryErr;
+                }
+                showAppNotice('Σφάλμα πρόσβασης στο αρχείο: ' + signedPdfErrorMessage(error));
+                // Return to the piece we came from instead of dropping the viewer.
+                const previousItem = musicPieceById(previousId);
+                if (previousItem?.pdf_link) {
+                    try {
+                        const back = await bytesForSheetPdf(previousItem.pdf_link, previousId);
+                        await openPdfViewer(back, previousId, { shellReady: true, rethrow: true });
+                    } catch (backErr) {
+                        await closePdfViewer();
+                    }
+                } else {
+                    await closePdfViewer();
+                }
+            } finally {
+                pdfOpenBusy = false;
+            }
         }
 
         async function openSecurePdf(filePath, pieceId) {
@@ -4316,6 +4494,8 @@
         async function openInternalRegulations() {
             if (pdfOpenBusy || isPdfViewerOpen()) return;
             pdfOpenBusy = true;
+            // Read-only document: no piece chaining from a previous score.
+            viewerPieceSequence = [];
             showPdfViewerShell({ readOnly: true, pieceId: 'internal-regulations' });
             try {
                 const latest = await getLatestInternalRegulations();
@@ -4618,7 +4798,16 @@
                     pageSwipeStartX = null;
                     pageSwipeStartY = null;
                     if (Math.abs(deltaX) > 70 && Math.abs(deltaX) > Math.abs(deltaY) * 1.35) {
-                        changePage(deltaX < 0 ? 1 : -1);
+                        // At the last page swipe left moves to the next piece in
+                        // the set order (wrapping); at the first page it rewinds.
+                        if (deltaX < 0) {
+                            if (pdfDoc && pageNum < pdfDoc.numPages) changePage(1);
+                            else stepPieceInViewer(1);
+                        } else if (pageNum > 1) {
+                            changePage(-1);
+                        } else {
+                            stepPieceInViewer(-1);
+                        }
                         return;
                     }
                 }
