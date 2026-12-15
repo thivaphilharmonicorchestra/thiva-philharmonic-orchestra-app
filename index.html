@@ -3972,12 +3972,59 @@
                 });
         }
 
-        // Pieces the current musician may open, in set order.
+        // Canonical part id of a library row (lowercased), or '' when absent.
+        function musicRowPartId(item) {
+            return String(item?.musical_part_id || '').trim().toLowerCase();
+        }
+
+        // Identity tokens of a library row, used to keep swipe chaining inside
+        // one instrument part. Rows written by the uploader carry
+        // musical_part_id (migration 0032 keeps instrument_part aligned with
+        // the part display_name), while older catalogue rows may only have the
+        // text label. Both are collected so legacy and current rows chain.
+        function musicRowPartTokens(item) {
+            if (!item) return [];
+            const tokens = [];
+            const partId = musicRowPartId(item);
+            if (partId) tokens.push(`part:${partId}`);
+            const label = String(item.instrument_part || '').trim().toLowerCase();
+            if (label) tokens.push(`label:${label}`);
+            return tokens;
+        }
+
+        // True when two library rows belong to the same instrument part. When
+        // both rows name a part, the part id is authoritative and a shared text
+        // label alone must not merge two distinct parts (labels can be stale
+        // legacy text). When one side has no part id at all -- a pre-0032
+        // catalogue row -- its part cannot be resolved, so it bridges by label
+        // to every row carrying that label. That is intentionally permissive:
+        // a legacy snare row stays swipeable with all snare rows instead of
+        // being orphaned.
+        function sharesInstrumentPart(a, b) {
+            const tokensA = musicRowPartTokens(a);
+            const tokensB = musicRowPartTokens(b);
+            if (!tokensA.length || !tokensB.length) return false;
+            const partIdA = musicRowPartId(a);
+            const partIdB = musicRowPartId(b);
+            if (partIdA && partIdB) return partIdA === partIdB;
+            return tokensA.some(token => tokensB.includes(token));
+        }
+
+        // Pieces the current musician may open, in set order, limited to the
+        // instrument part of the piece that was tapped. Multi-instrument users
+        // (an admin holding every part, a percussion section holding all
+        // percussion) therefore chain snare to the next snare instead of
+        // stepping into the bass drum row. Rows carrying no part information
+        // at all keep the previous whole-set behaviour.
         function setPieceSequenceFor(item) {
             if (!item) return [];
             const setName = (item.concert_set || '').trim();
             const pool = setName ? setOrderRows(setName) : [item];
-            return pool.filter(row => row.pdf_link).map(row => Number(row.id));
+            const playable = pool.filter(row => row.pdf_link);
+            if (!musicRowPartTokens(item).length) return playable.map(row => Number(row.id));
+            return playable
+                .filter(row => sharesInstrumentPart(item, row))
+                .map(row => Number(row.id));
         }
 
         function renderSetOrderList() {
