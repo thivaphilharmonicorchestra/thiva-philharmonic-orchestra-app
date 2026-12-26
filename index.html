@@ -3402,7 +3402,7 @@
                     ${allSets.length ? `
                     <div class="mt-4 bg-slate-800 p-4 rounded-xl border border-slate-700">
                         <h3 class="font-bold text-sm text-indigo-400 mb-2">Διαχειριστής: Σειρά κομματιών ανά σετ</h3>
-                        <p class="text-[11px] text-slate-400 mb-2">Η σειρά εφαρμόζεται αυτόματα σε όλες τις συσκευές και διέπει την πρόοδο με swipe στην προβολή παρτιτούρας.</p>
+                        <p class="text-[11px] text-slate-400 mb-2">Η σειρά εφαρμόζεται αυτόματα σε όλες τις συσκευές και σε όλα τα μέρη του ίδιου κομματιού, και διέπει την πρόοδο με swipe στην προβολή παρτιτούρας.</p>
                         <select id="so-set" class="w-full mb-2 p-2.5 bg-slate-900 border border-slate-700 rounded text-sm text-white">
                             ${allSets.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('')}
                         </select>
@@ -4027,45 +4027,91 @@
                 .map(row => Number(row.id));
         }
 
+        // Group the rows of one concert set into pieces (title + composer).
+        // Rows with an empty title stay individual so they can still be
+        // reordered. First-appearance order in the sorted rows is preserved,
+        // so legacy rows that were ordered per-part collapse into one piece
+        // at its earliest slot.
+        function setPieceGroups(setName) {
+            const rows = setOrderRows(setName);
+            const groups = [];
+            const byKey = new Map();
+            rows.forEach((row) => {
+                const title = String(row.piece_title || '').trim();
+                const composer = String(row.composer || '').trim();
+                const key = title
+                    ? `piece:${title.toLowerCase()}|${composer.toLowerCase()}`
+                    : `row:${Number(row.id) || 0}`;
+                let group = byKey.get(key);
+                if (!group) {
+                    group = { key, title, composer, rows: [] };
+                    byKey.set(key, group);
+                    groups.push(group);
+                }
+                group.rows.push(row);
+            });
+            return groups;
+        }
+
+        // Render one reorderable item per piece (not per part row). Moving an
+        // item moves every part of that piece together.
         function renderSetOrderList() {
             const select = document.getElementById('so-set');
             const list = document.getElementById('so-list');
             if (!select || !list) return;
             const setName = select.value;
-            const rows = setOrderRows(setName);
-            if (!rows.length) {
+            const groups = setPieceGroups(setName);
+            if (!groups.length) {
                 list.innerHTML = '<p class="text-[11px] text-slate-500">Δεν υπάρχουν κομμάτια σε αυτό το σετ.</p>';
                 return;
             }
-            list.innerHTML = rows.map((row, index) => `
-                <div class="flex items-center justify-between gap-2 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2">
-                    <div class="min-w-0">
-                        <span class="text-[10px] text-indigo-300 font-semibold mr-1">${index + 1}.</span>
-                        <span class="text-xs text-white">${escapeHtml(row.piece_title || '')} • ${escapeHtml(musicPartLabel(row))}</span>
-                    </div>
-                    <div class="flex items-center gap-1 shrink-0">
-                        <button type="button" data-move-set-piece data-set="${escapeHtml(setName)}" data-index="${index}" data-move="-1" ${index === 0 ? 'disabled' : ''} class="h-8 w-8 flex items-center justify-center rounded-md bg-slate-700 text-slate-200 disabled:opacity-40" aria-label="Μεταφορά πιο πάνω">↑</button>
-                        <button type="button" data-move-set-piece data-set="${escapeHtml(setName)}" data-index="${index}" data-move="1" ${index === rows.length - 1 ? 'disabled' : ''} class="h-8 w-8 flex items-center justify-center rounded-md bg-slate-700 text-slate-200 disabled:opacity-40" aria-label="Μεταφορά πιο κάτω">↓</button>
-                    </div>
-                </div>`).join('');
+            list.innerHTML = groups.map((group, index) => {
+                const title = group.title || 'Χωρίς τίτλο';
+                const composerLine = group.composer ? ` • ${escapeHtml(group.composer)}` : '';
+                const partCount = group.rows.length;
+                const countBadge = partCount > 1
+                    ? `<span class="text-[10px] text-indigo-300 font-semibold ml-1">${partCount} μέρη</span>`
+                    : '';
+                const partLabels = group.rows.map(row => escapeHtml(musicPartLabel(row))).join(' · ');
+                return `
+                    <div class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2">
+                        <div class="flex items-center justify-between gap-2">
+                            <div class="min-w-0">
+                                <span class="text-[10px] text-indigo-300 font-semibold mr-1">${index + 1}.</span>
+                                <span class="text-xs text-white">${escapeHtml(title)}${composerLine}</span>
+                                ${countBadge}
+                            </div>
+                            <div class="flex items-center gap-1 shrink-0">
+                                <button type="button" data-move-set-piece data-set="${escapeHtml(setName)}" data-index="${index}" data-move="-1" ${index === 0 ? 'disabled' : ''} class="h-8 w-8 flex items-center justify-center rounded-md bg-slate-700 text-slate-200 disabled:opacity-40" aria-label="Μεταφορά πιο πάνω">↑</button>
+                                <button type="button" data-move-set-piece data-set="${escapeHtml(setName)}" data-index="${index}" data-move="1" ${index === groups.length - 1 ? 'disabled' : ''} class="h-8 w-8 flex items-center justify-center rounded-md bg-slate-700 text-slate-200 disabled:opacity-40" aria-label="Μεταφορά πιο κάτω">↓</button>
+                            </div>
+                        </div>
+                        ${partLabels ? `<div class="text-[10px] text-slate-400 mt-1">${partLabels}</div>` : ''}
+                    </div>`;
+            }).join('');
         }
 
-        // Move a piece up/down inside its set and persist the new order.
-        async function moveSetPiece(setName, index, delta) {
+        // Move a whole piece (all its part rows together) up/down inside its
+        // set and persist the new order. Every row of one piece shares the
+        // same set_order, so the piece occupies a single position and its
+        // parts stay adjacent (ties fall back to insertion id).
+        async function moveSetPiece(setName, groupIndex, delta) {
             if (!isAdminRole()) {
                 showAppNotice('Μόνο οι διαχειριστές μπορούν να αλλάξουν τη σειρά.');
                 return;
             }
-            const rows = setOrderRows(setName);
-            const target = index + delta;
-            if (index < 0 || index >= rows.length || target < 0 || target >= rows.length) return;
-            const reordered = rows.slice();
-            const [moved] = reordered.splice(index, 1);
+            const groups = setPieceGroups(setName);
+            const target = groupIndex + delta;
+            if (groupIndex < 0 || groupIndex >= groups.length || target < 0 || target >= groups.length) return;
+            const reordered = groups.slice();
+            const [moved] = reordered.splice(groupIndex, 1);
             reordered.splice(target, 0, moved);
             const changes = [];
-            reordered.forEach((row, i) => {
+            reordered.forEach((group, i) => {
                 const order = i + 1;
-                if ((Number(row.set_order) || 0) !== order) changes.push({ row, order });
+                group.rows.forEach((row) => {
+                    if ((Number(row.set_order) || 0) !== order) changes.push({ row, order });
+                });
             });
             if (!changes.length) return;
             const rollback = changes.map(change => ({ id: change.row.id, order: Number(change.row.set_order) || 0 }));
