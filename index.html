@@ -1080,18 +1080,36 @@
             return { error: lastError };
         }
 
-        async function loadAttendanceRows(maxAttempts = 3) {
-            let lastError = null;
-            for (let attempt = 0; attempt < maxAttempts; attempt++) {
-                const res = await supabaseClient
-                    .from('event_responses')
-                    .select('status, excuse, user_email, event_id, actual_attendance, actual_set_at');
-                if (!res.error) return res;
-                lastError = res.error;
-                if (!isTransientSupabaseError(res.error) || attempt === maxAttempts - 1) break;
-                await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1)));
+        // Read event_responses deterministically and completely. A single
+        // unpaginated select can be silently truncated by the API row limit
+        // and returns rows in an arbitrary order, which made recent events
+        // look partially marked while older ones looked complete. Order by id
+        // and page through 1000-row chunks until a short page arrives.
+        async function fetchAllEventResponses(selectColumns, maxAttempts = 3, pageSize = 1000) {
+            const rows = [];
+            let start = 0;
+            for (;;) {
+                let res = null;
+                for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                    res = await supabaseClient
+                        .from('event_responses')
+                        .select(selectColumns)
+                        .order('id', { ascending: true })
+                        .range(start, start + pageSize - 1);
+                    if (!res.error) break;
+                    if (!isTransientSupabaseError(res.error) || attempt === maxAttempts - 1) break;
+                    await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1)));
+                }
+                if (res?.error) return { data: null, error: res.error };
+                const batch = res.data || [];
+                rows.push(...batch);
+                if (batch.length < pageSize) return { data: rows, error: null };
+                start += pageSize;
             }
-            return { data: null, error: lastError };
+        }
+
+        async function loadAttendanceRows(maxAttempts = 3) {
+            return fetchAllEventResponses('status, excuse, user_email, event_id, actual_attendance, actual_set_at', maxAttempts);
         }
 
         async function readTabSnapshot(key) {
@@ -6840,7 +6858,7 @@
             const [{ data: events, error: eventsError }, { profiles }, { data: responses, error: responsesError }] = await Promise.all([
                 supabaseClient.from('band_events').select('id, event_name, event_type, date, time, end_time'),
                 loadProfilesWithAssignments(),
-                supabaseClient.from('event_responses').select('event_id, user_email, status, excuse, actual_attendance')
+                fetchAllEventResponses('event_id, user_email, status, excuse, actual_attendance')
             ]);
             if (responsesError || eventsError) {
                 if (btn) btn.disabled = false;
