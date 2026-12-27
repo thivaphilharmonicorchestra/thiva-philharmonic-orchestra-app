@@ -1061,6 +1061,39 @@
             return '<p class="text-[11px] text-amber-200/90 bg-amber-950/40 border border-amber-800/50 rounded-lg px-3 py-2 mb-3">Χωρίς σύνδεση — εμφανίζονται τα τελευταία αποθηκευμένα στοιχεία σε αυτή τη συσκευή.</p>';
         }
 
+        function isTransientSupabaseError(error) {
+            const code = String(error?.code || '');
+            if (code === '53308' || code === '57014') return true;
+            const msg = String(error?.message || '').toLowerCase();
+            return msg.includes('timeout') || msg.includes('network') || msg.includes('failed to fetch') || msg.includes('rate limit') || msg.includes('too many');
+        }
+
+        async function retryTransientWrite(build, attempts = 4) {
+            let lastError = null;
+            for (let attempt = 0; attempt < attempts; attempt++) {
+                const result = await build();
+                if (!result.error) return result;
+                lastError = result.error;
+                if (!isTransientSupabaseError(result.error) || attempt === attempts - 1) break;
+                await new Promise(resolve => setTimeout(resolve, 300 * (attempt + 1)));
+            }
+            return { error: lastError };
+        }
+
+        async function loadAttendanceRows(maxAttempts = 3) {
+            let lastError = null;
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                const res = await supabaseClient
+                    .from('event_responses')
+                    .select('status, excuse, user_email, event_id, actual_attendance, actual_set_at');
+                if (!res.error) return res;
+                lastError = res.error;
+                if (!isTransientSupabaseError(res.error) || attempt === maxAttempts - 1) break;
+                await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1)));
+            }
+            return { data: null, error: lastError };
+        }
+
         async function readTabSnapshot(key) {
             const snap = await scoresGetMeta(currentUser?.id);
             return snap?.tabs?.[key] || null;
@@ -1413,6 +1446,7 @@
         let homeTabCache = { announcements: null, events: null };
         let notificationsTabCache = null;
         let attendanceTabCache = null;
+        let attendanceFetchError = '';
         let memberAttendanceKind = 'all';
         let memberAttendanceMonth = '';
         let regulationsMetaCache = { date: '', path: '' };
@@ -5632,18 +5666,28 @@
                         if (isAdmin) {
                             const loaded = await loadProfilesWithAssignments();
                             profiles = loaded.profiles || [];
-                            const { data: liveAtt } = await supabaseClient
-                                .from('event_responses')
-                                .select('status, excuse, user_email, event_id, actual_attendance');
-                            allAttendance = liveAtt || [];
-                            attendanceTabCache = { events, profiles, allAttendance, myResponses };
-                            await writeTabSnapshot('attendance', { mode: 'staff', events, profiles, allAttendance });
+                            const attRes = await loadAttendanceRows();
+                            if (attRes.error) {
+                                attendanceFetchError = attRes.error.message || 'Το πρόγραμμα ανίχνευσε σφάλμα ανάγνωσης παρουσιών.';
+                                console.warn('attendance load failed', attRes.error);
+                            } else {
+                                attendanceFetchError = '';
+                                allAttendance = attRes.data || [];
+                                attendanceTabCache = { events, profiles, allAttendance, myResponses };
+                                await writeTabSnapshot('attendance', { mode: 'staff', events, profiles, allAttendance });
+                            }
                         } else {
                             const userEmail = (currentUser?.email || currentProfile?.email || '').trim().toLowerCase();
-                            const { data: liveMine } = await supabaseClient.from('event_responses').select('*').eq('user_email', userEmail);
-                            myResponses = liveMine || [];
-                            attendanceTabCache = { events, profiles, allAttendance, myResponses };
-                            await writeTabSnapshot('attendance', { mode: 'self', events, myResponses });
+                            const mineRes = await loadAttendanceRows();
+                            if (mineRes.error) {
+                                attendanceFetchError = mineRes.error.message || 'Το πρόγραμμα ανίχνευσε σφάλμα ανάγνωσης παρουσιών.';
+                                console.warn('attendance load failed', mineRes.error);
+                            } else {
+                                attendanceFetchError = '';
+                                myResponses = mineRes.data || [];
+                                attendanceTabCache = { events, profiles, allAttendance, myResponses };
+                                await writeTabSnapshot('attendance', { mode: 'self', events, myResponses });
+                            }
                         }
                     }
                 } catch (e) {
@@ -5673,8 +5717,11 @@
                     ${isAdmin ? `<p class="text-xs text-slate-400 mt-1 mb-2">Συγκεντρωτική κατάσταση παρουσιών</p>
                 <button type="button" id="attendance-export-btn" onclick="exportAttendanceWorkbook()" class="w-full bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 disabled:pointer-events-none text-white py-2 rounded-lg text-xs font-semibold">Εξαγωγή παρουσιών (*.xlsx)</button>` : ''}
                 </div>
-                <div class="tab-scroll">
             `;
+            if (attendanceFetchError) {
+                html += `<div class="bg-amber-900/30 border border-amber-700 text-amber-200 text-xs rounded-lg px-3 py-2 mb-3">Δεν ήταν δυνατή η επιβεβαίωση των αποθηκευμένων παρουσιών (${escapeHtml(attendanceFetchError)}). Ξαναδοκιμάστε λίγο αργότερα ή ελέγξτε τη σύνδεση.</div>`;
+            }
+            html += `<div class="tab-scroll">`;
             
             if (isAdmin) {
 
@@ -6306,13 +6353,14 @@
                     return;
                 }
             }
-            const { data: existing } = await supabaseClient
+            const readRes = await supabaseClient
                 .from('event_responses')
                 .select('actual_attendance, actual_note, actual_set_at')
                 .eq('event_id', eventId)
                 .eq('user_email', userEmail)
                 .maybeSingle();
-            const { error } = await supabaseClient
+            const existing = readRes.error ? null : readRes.data;
+            const { error } = await retryTransientWrite(() => supabaseClient
                 .from('event_responses')
                 .upsert(
                     [{
@@ -6325,8 +6373,8 @@
                         actual_set_at: existing?.actual_set_at ?? null
                     }],
                     { onConflict: 'event_id,user_email' }
-                );
-            if (error) showAppNotice(`Σφάλμα δήλωσης:\n${error.message}`);
+                ));
+            if (error) showAppNotice(`Η δήλωση δεν αποθηκεύτηκε:\n${error.message}`);
             else {
                 patchAttendanceCache(eventId, userEmail, { status, excuse });
                 await renderAttendanceTab({ quiet: true, skipFetch: true, ...view });
@@ -6346,13 +6394,14 @@
                 return;
             }
             const view = captureAttendanceView(eventId, userEmail);
-            const { data: existing } = await supabaseClient
+            const readRes = await supabaseClient
                 .from('event_responses')
                 .select('status, excuse')
                 .eq('event_id', eventId)
                 .eq('user_email', userEmail)
                 .maybeSingle();
-            const { error } = await supabaseClient
+            const existing = readRes.error ? null : readRes.data;
+            const { error } = await retryTransientWrite(() => supabaseClient
                 .from('event_responses')
                 .upsert(
                     [{
@@ -6364,10 +6413,20 @@
                         actual_set_at: new Date().toISOString()
                     }],
                     { onConflict: 'event_id,user_email' }
-                );
-            if (error) showAppNotice(`Σφάλμα παρουσίας:\n${error.message}`);
+                ));
+            if (error) showAppNotice(`Η καταχώρηση παρουσίας δεν αποθηκεύτηκε:\n${error.message}`);
             else {
-                patchAttendanceCache(eventId, userEmail, { actual_attendance: actual });
+                const confirm = await supabaseClient
+                    .from('event_responses')
+                    .select('actual_attendance')
+                    .eq('event_id', eventId)
+                    .eq('user_email', userEmail)
+                    .maybeSingle();
+                if (!confirm.error && confirm.data && confirm.data.actual_attendance !== actual) {
+                    showAppNotice(`Η παρουσία «${actual}» δεν επιβεβαιώθηκε στη βάση (πιθανώς αποκρύφθηκε από τον πυροσύρτη). Ελέγξτε τον ρόλο του λογαριασμού σας και την εφαρμογή των μεταναστάσεων.`);
+                } else {
+                    patchAttendanceCache(eventId, userEmail, { actual_attendance: actual });
+                }
                 await renderAttendanceTab({ quiet: true, skipFetch: true, ...view });
             }
         }
@@ -6778,11 +6837,17 @@
             }
             try {
 
-            const [{ data: events }, { profiles }, { data: responses }] = await Promise.all([
+            const [{ data: events, error: eventsError }, { profiles }, { data: responses, error: responsesError }] = await Promise.all([
                 supabaseClient.from('band_events').select('id, event_name, event_type, date, time, end_time'),
                 loadProfilesWithAssignments(),
                 supabaseClient.from('event_responses').select('event_id, user_email, status, excuse, actual_attendance')
             ]);
+            if (responsesError || eventsError) {
+                if (btn) btn.disabled = false;
+                setTabLoading(false);
+                showAppNotice(`Δεν ήταν δυνατή η ανάγνωση των δεδομένων για την εξαγωγή παρουσιών:\n${(responsesError || eventsError).message}`);
+                return;
+            }
 
             const endedEvents = (events || []).filter(ev => eventHasEnded(ev));
             sortEventsChronologically(endedEvents);
